@@ -8,7 +8,7 @@ def convert_company_dependent(env):
         env,
         """
         ALTER TABLE res_partner RENAME COLUMN default_purchase_journal_id TO default_purchase_journal_id_temp;
-        ALTER TABLE res_partner ADD COLUMN default_purchase_journal_id_temp jsonb;
+        ALTER TABLE res_partner ADD COLUMN default_purchase_journal_id jsonb;
         """
     )
     openupgrade.logged_query(
