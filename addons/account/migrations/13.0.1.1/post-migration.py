@@ -240,6 +240,45 @@ def migration_invoice_moves(env):
     SET aml_matched = True
     FROM sub
     WHERE ail_main.id = sub.id""")
+    if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+        query = sql.SQL("""
+        WITH matches AS (
+            SELECT unnest(amls) as aml_id, unnest(ails) as ail_id
+            FROM (
+                SELECT array_agg(aml_id ORDER BY aml_id) as amls, ails
+                FROM (
+                    SELECT aml.id as aml_id, array_agg(ail.id ORDER BY ail.id) as ails
+                    FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state NOT IN ('draft', 'cancel')
+                    JOIN account_move am ON ail.invoice_id = am.old_invoice_id
+                    JOIN res_company rc ON ai.company_id = rc.id
+                    JOIN account_move_line aml ON am.id = aml.move_id
+                    {where}
+                    GROUP BY aml.id
+                ) group_by_aml
+                GROUP BY ails
+            ) group_by_ail
+        ), sub AS (
+            UPDATE account_move_line aml
+            SET exclude_from_invoice_tab = FALSE, sequence = ail.sequence, name = ail.name,
+                price_unit = ail.price_unit, discount = ail.discount, price_subtotal = ail.price_subtotal,
+                price_total = ail.price_total, display_type = ail.display_type,
+                is_rounding_line = ail.is_rounding_line, old_invoice_line_id = ail.id,
+                create_uid = ail.create_uid, create_date = ail.create_date,
+                package_qty = ail.package_qty,
+                product_qty_package = ail.product_qty_package,
+                price_policy = ail.price_policy,
+                base_price = ail.base_price
+            FROM matches
+            JOIN account_invoice_line ail ON matches.ail_id = ail.id
+            WHERE matches.aml_id = aml.id
+            RETURNING ail.id
+        )
+        UPDATE account_invoice_line ail_main
+        SET aml_matched = True
+        FROM sub
+        WHERE ail_main.id = sub.id""")
+
     # We assign to the move lines information from the matching invoice line.
     # Everything that has a tax_line_id (originator tax) is by definition originating
     # from the invoice taxes, not from invoice lines.
@@ -272,25 +311,99 @@ def migration_invoice_moves(env):
             AND aml.old_invoice_line_id IS NULL"""))
     )
     # 2st: exclude from invoice_tab the grouped ones
-    openupgrade.logged_query(
-        env.cr, """
-        UPDATE account_move_line aml
-        SET exclude_from_invoice_tab = TRUE, sequence = ail.sequence,
-        name = '(OLD GROUPED ITEM)' || aml.name,
-        create_uid = ail.create_uid, create_date = ail.create_date
-        FROM account_invoice_line ail
-            JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state NOT IN ('draft', 'cancel')
-            JOIN account_move am ON ail.invoice_id = am.old_invoice_id
-        WHERE am.id = aml.move_id AND ail.company_id = aml.company_id AND ail.account_id = aml.account_id
-            AND ail.partner_id = aml.partner_id
-            AND ((ail.product_id IS NULL AND aml.product_id IS NULL) OR ail.product_id = aml.product_id)
-            AND ((ail.uom_id IS NULL AND aml.product_uom_id IS NULL) OR ail.uom_id = aml.product_uom_id)
-            AND ((ail.account_analytic_id IS NULL AND aml.analytic_account_id IS NULL)
-                OR ail.account_analytic_id = aml.analytic_account_id)
-            AND aml.tax_line_id IS NULL
-            AND aml.old_invoice_line_id IS NULL
-            """,
-    )
+    if openupgrade.column_exists(env.cr, "account_move_line", "mig18_display_type"):
+        # Set mig18_display_type to NULL to exclude it from invoice tab
+        if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+            openupgrade.logged_query(
+                env.cr, """
+                UPDATE account_move_line aml
+                SET exclude_from_invoice_tab = TRUE, sequence = ail.sequence,
+                    name = '(OLD GROUPED ITEM)' || aml.name,
+                    create_uid = ail.create_uid, create_date = ail.create_date,
+                    mig18_display_type = NULL,
+                    package_qty = ail.package_qty,
+                    product_qty_package = ail.product_qty_package,
+                    price_policy = ail.price_policy,
+                    base_price = ail.base_price
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state NOT IN ('draft', 'cancel')
+                    JOIN account_move am ON ail.invoice_id = am.old_invoice_id
+                WHERE am.id = aml.move_id AND ail.company_id = aml.company_id AND ail.account_id = aml.account_id
+                    AND ail.partner_id = aml.partner_id
+                    AND ((ail.product_id IS NULL AND aml.product_id IS NULL) OR ail.product_id = aml.product_id)
+                    AND ((ail.uom_id IS NULL AND aml.product_uom_id IS NULL) OR ail.uom_id = aml.product_uom_id)
+                    AND ((ail.account_analytic_id IS NULL AND aml.analytic_account_id IS NULL)
+                        OR ail.account_analytic_id = aml.analytic_account_id)
+                    AND aml.tax_line_id IS NULL
+                    AND aml.old_invoice_line_id IS NULL
+                    """,
+            )
+        else:
+            openupgrade.logged_query(
+                env.cr, """
+                UPDATE account_move_line aml
+                SET exclude_from_invoice_tab = TRUE, sequence = ail.sequence,
+                name = '(OLD GROUPED ITEM)' || aml.name,
+                create_uid = ail.create_uid, create_date = ail.create_date,
+                mig18_display_type = NULL
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state NOT IN ('draft', 'cancel')
+                    JOIN account_move am ON ail.invoice_id = am.old_invoice_id
+                WHERE am.id = aml.move_id AND ail.company_id = aml.company_id AND ail.account_id = aml.account_id
+                    AND ail.partner_id = aml.partner_id
+                    AND ((ail.product_id IS NULL AND aml.product_id IS NULL) OR ail.product_id = aml.product_id)
+                    AND ((ail.uom_id IS NULL AND aml.product_uom_id IS NULL) OR ail.uom_id = aml.product_uom_id)
+                    AND ((ail.account_analytic_id IS NULL AND aml.analytic_account_id IS NULL)
+                        OR ail.account_analytic_id = aml.analytic_account_id)
+                    AND aml.tax_line_id IS NULL
+                    AND aml.old_invoice_line_id IS NULL
+                    """,
+            )
+    else:
+        if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+            openupgrade.logged_query(
+                env.cr, """
+                UPDATE account_move_line aml
+                SET exclude_from_invoice_tab = TRUE, sequence = ail.sequence,
+                    name = '(OLD GROUPED ITEM)' || aml.name,
+                    create_uid = ail.create_uid, create_date = ail.create_date,
+                    package_qty = ail.package_qty,
+                    product_qty_package = ail.product_qty_package,
+                    price_policy = ail.price_policy,
+                    base_price = ail.base_price
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state NOT IN ('draft', 'cancel')
+                    JOIN account_move am ON ail.invoice_id = am.old_invoice_id
+                WHERE am.id = aml.move_id AND ail.company_id = aml.company_id AND ail.account_id = aml.account_id
+                    AND ail.partner_id = aml.partner_id
+                    AND ((ail.product_id IS NULL AND aml.product_id IS NULL) OR ail.product_id = aml.product_id)
+                    AND ((ail.uom_id IS NULL AND aml.product_uom_id IS NULL) OR ail.uom_id = aml.product_uom_id)
+                    AND ((ail.account_analytic_id IS NULL AND aml.analytic_account_id IS NULL)
+                        OR ail.account_analytic_id = aml.analytic_account_id)
+                    AND aml.tax_line_id IS NULL
+                    AND aml.old_invoice_line_id IS NULL
+                    """,
+            )
+        else:
+            openupgrade.logged_query(
+                env.cr, """
+                UPDATE account_move_line aml
+                SET exclude_from_invoice_tab = TRUE, sequence = ail.sequence,
+                name = '(OLD GROUPED ITEM)' || aml.name,
+                create_uid = ail.create_uid, create_date = ail.create_date
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state NOT IN ('draft', 'cancel')
+                    JOIN account_move am ON ail.invoice_id = am.old_invoice_id
+                WHERE am.id = aml.move_id AND ail.company_id = aml.company_id AND ail.account_id = aml.account_id
+                    AND ail.partner_id = aml.partner_id
+                    AND ((ail.product_id IS NULL AND aml.product_id IS NULL) OR ail.product_id = aml.product_id)
+                    AND ((ail.uom_id IS NULL AND aml.product_uom_id IS NULL) OR ail.uom_id = aml.product_uom_id)
+                    AND ((ail.account_analytic_id IS NULL AND aml.analytic_account_id IS NULL)
+                        OR ail.account_analytic_id = aml.analytic_account_id)
+                    AND aml.tax_line_id IS NULL
+                    AND aml.old_invoice_line_id IS NULL
+                    """,
+            )
     # 3rd: assure they have a corresponding old_invoice_line_id. If not, exclude them from invoice tab
     openupgrade.logged_query(
         env.cr, """
@@ -303,53 +416,223 @@ def migration_invoice_moves(env):
         """,
     )
     # 4th. Adding all the missing lines
-    openupgrade.logged_query(
-        env.cr, """
-        INSERT INTO account_move_line (company_id, journal_id, account_id,
-        exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
-        price_subtotal, price_total, company_currency_id, currency_id, partner_id, product_uom_id,
-        product_id, analytic_account_id, display_type, is_rounding_line,
-        move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
-        write_date, parent_state, move_name, credit, debit, balance)
-        SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
-        ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
-        ail.price_total, rc.currency_id, CASE WHEN rc.currency_id != ail.currency_id
-        THEN ail.currency_id ELSE NULL END, ail.partner_id, ail.uom_id,
-        ail.product_id, ail.account_analytic_id, ail.display_type,
-        ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
-        ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
-        0.0, 0.0, 0.0
-        FROM account_invoice_line ail
-            JOIN account_invoice ai ON ail.invoice_id = ai.id
-            JOIN account_move am ON am.old_invoice_id = ai.id
-            LEFT JOIN res_company rc ON ail.company_id = rc.id
-        WHERE ail.aml_matched IS DISTINCT FROM TRUE AND ai.state NOT IN ('draft', 'cancel')""",
-    )
+    if openupgrade.column_exists(env.cr, "account_move_line", "mig18_display_type"):
+        # Set mig18_display_type = product because they're invoice lines
+        if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                    exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                    price_subtotal, price_total, company_currency_id, currency_id, mig18_currency_id,
+                    partner_id, product_uom_id,
+                    product_id, analytic_account_id, display_type, mig18_display_type, is_rounding_line,
+                    move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                    write_date, parent_state, move_name, credit, debit, balance,
+                    package_qty, product_qty_package, price_policy, base_price
+                )
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                    ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                    ail.price_total, rc.currency_id,
+                    CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                    THEN ail.currency_id ELSE NULL END, rc.currency_id, ail.partner_id, ail.uom_id,
+                    ail.product_id, ail.account_analytic_id, ail.display_type, 'product',
+                    ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                    ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                    0.0, 0.0, 0.0,
+                    ail.package_qty, ail.product_qty_package, ail.price_policy, ail.base_price
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id
+                    JOIN account_move am ON am.old_invoice_id = ai.id
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                WHERE ail.aml_matched IS DISTINCT FROM TRUE AND ai.state NOT IN ('draft', 'cancel')""",
+            )
+        else:
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                price_subtotal, price_total, company_currency_id, currency_id, mig18_currency_id,
+                partner_id, product_uom_id,
+                product_id, analytic_account_id, display_type, mig18_display_type, is_rounding_line,
+                move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                write_date, parent_state, move_name, credit, debit, balance)
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                ail.price_total, rc.currency_id,
+                CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                THEN ail.currency_id ELSE NULL END, rc.currency_id, ail.partner_id, ail.uom_id,
+                ail.product_id, ail.account_analytic_id, ail.display_type, 'product',
+                ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                0.0, 0.0, 0.0
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id
+                    JOIN account_move am ON am.old_invoice_id = ai.id
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                WHERE ail.aml_matched IS DISTINCT FROM TRUE AND ai.state NOT IN ('draft', 'cancel')""",
+            )
+    else:
+        if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                    exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                    price_subtotal, price_total, company_currency_id, currency_id, partner_id, product_uom_id,
+                    product_id, analytic_account_id, display_type, is_rounding_line,
+                    move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                    write_date, parent_state, move_name, credit, debit, balance,
+                    package_qty, product_qty_package, price_policy, base_price
+                )
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                    ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                    ail.price_total, rc.currency_id, CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                    THEN ail.currency_id ELSE NULL END, ail.partner_id, ail.uom_id,
+                    ail.product_id, ail.account_analytic_id, ail.display_type,
+                    ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                    ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                    0.0, 0.0, 0.0, 
+                    ail.package_qty, ail.product_qty_package, ail.price_policy, ail.base_price
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id
+                    JOIN account_move am ON am.old_invoice_id = ai.id
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                WHERE ail.aml_matched IS DISTINCT FROM TRUE AND ai.state NOT IN ('draft', 'cancel')""",
+            )
+        else:
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                price_subtotal, price_total, company_currency_id, currency_id, partner_id, product_uom_id,
+                product_id, analytic_account_id, display_type, is_rounding_line,
+                move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                write_date, parent_state, move_name, credit, debit, balance)
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                ail.price_total, rc.currency_id, CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                THEN ail.currency_id ELSE NULL END, ail.partner_id, ail.uom_id,
+                ail.product_id, ail.account_analytic_id, ail.display_type,
+                ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                0.0, 0.0, 0.0
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id
+                    JOIN account_move am ON am.old_invoice_id = ai.id
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                WHERE ail.aml_matched IS DISTINCT FROM TRUE AND ai.state NOT IN ('draft', 'cancel')""",
+            )
     # Draft or Cancel Invoice Lines
-    openupgrade.logged_query(
-        env.cr, """
-        INSERT INTO account_move_line (company_id, journal_id, account_id,
-        exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
-        price_subtotal, price_total, company_currency_id, currency_id, partner_id, product_uom_id,
-        product_id, analytic_account_id, display_type, is_rounding_line,
-        move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
-        write_date, parent_state, move_name, credit, debit, balance)
-        SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
-        ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
-        ail.price_total, rc.currency_id, CASE WHEN rc.currency_id != ail.currency_id
-        THEN ail.currency_id ELSE NULL END, ail.partner_id, ail.uom_id,
-        ail.product_id, ail.account_analytic_id, ail.display_type,
-        ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
-        ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
-        0.0, 0.0, 0.0
-        FROM account_invoice_line ail
-            JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
-            LEFT JOIN res_company rc ON ail.company_id = rc.id
-        JOIN account_move am ON am.old_invoice_id = ai.id
-        JOIN account_account aa ON ai.account_id = aa.id
-        WHERE aa.internal_type in ('receivable', 'payable')""",
-    )
+    if openupgrade.column_exists(env.cr, "account_move_line", "mig18_display_type"):
+        # Set mig18_display_type = product because they're invoice lines
+        if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                    exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                    price_subtotal, price_total, company_currency_id, currency_id, mig18_currency_id,
+                    partner_id, product_uom_id,
+                    product_id, analytic_account_id, display_type, mig18_display_type, is_rounding_line,
+                    move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                    write_date, parent_state, move_name, credit, debit, balance,
+                    package_qty, product_qty_package, price_policy, base_price
+                )
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                ail.price_total, rc.currency_id, 
+                CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                THEN ail.currency_id ELSE NULL END, rc.currency_id, ail.partner_id, ail.uom_id,
+                ail.product_id, ail.account_analytic_id, ail.display_type, 'product',
+                ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                0.0, 0.0, 0.0,
+                ail.package_qty, ail.product_qty_package, ail.price_policy, ail.base_price
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                JOIN account_move am ON am.old_invoice_id = ai.id
+                JOIN account_account aa ON ai.account_id = aa.id
+                WHERE aa.internal_type in ('receivable', 'payable')""",
+            )
+        else:
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                price_subtotal, price_total, company_currency_id, currency_id, mig18_currency_id,
+                partner_id, product_uom_id,
+                product_id, analytic_account_id, display_type, mig18_display_type, is_rounding_line,
+                move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                write_date, parent_state, move_name, credit, debit, balance)
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                ail.price_total, rc.currency_id, 
+                CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                THEN ail.currency_id ELSE NULL END, rc.currency_id, ail.partner_id, ail.uom_id,
+                ail.product_id, ail.account_analytic_id, ail.display_type, 'product',
+                ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                0.0, 0.0, 0.0
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                JOIN account_move am ON am.old_invoice_id = ai.id
+                JOIN account_account aa ON ai.account_id = aa.id
+                WHERE aa.internal_type in ('receivable', 'payable')""",
+            )
+    else:
+        if openupgrade.column_exists(env.cr, "account_invoice_line", "package_qty"):
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                    exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                    price_subtotal, price_total, company_currency_id, currency_id, partner_id, product_uom_id,
+                    product_id, analytic_account_id, display_type, is_rounding_line,
+                    move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                    write_date, parent_state, move_name, credit, debit, balance,
+                    package_qty, product_qty_package, price_policy, base_price
+                )
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                ail.price_total, rc.currency_id, CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                THEN ail.currency_id ELSE NULL END, ail.partner_id, ail.uom_id,
+                ail.product_id, ail.account_analytic_id, ail.display_type,
+                ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                0.0, 0.0, 0.0,
+                ail.package_qty, ail.product_qty_package, ail.price_policy, ail.base_price
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                JOIN account_move am ON am.old_invoice_id = ai.id
+                JOIN account_account aa ON ai.account_id = aa.id
+                WHERE aa.internal_type in ('receivable', 'payable')""",
+            )
+        else:
+            openupgrade.logged_query(
+                env.cr, """
+                INSERT INTO account_move_line (company_id, journal_id, account_id,
+                exclude_from_invoice_tab, sequence, name, quantity, price_unit, discount,
+                price_subtotal, price_total, company_currency_id, currency_id, partner_id, product_uom_id,
+                product_id, analytic_account_id, display_type, is_rounding_line,
+                move_id, old_invoice_line_id, date, create_uid, create_date, write_uid,
+                write_date, parent_state, move_name, credit, debit, balance)
+                SELECT ail.company_id, am.journal_id, ail.account_id, FALSE, ail.sequence, ail.name,
+                ail.quantity, ail.price_unit, ail.discount, ail.price_subtotal,
+                ail.price_total, rc.currency_id, CASE WHEN rc.currency_id != ail.currency_id AND ail.currency_id IS NOT NULL
+                THEN ail.currency_id ELSE NULL END, ail.partner_id, ail.uom_id,
+                ail.product_id, ail.account_analytic_id, ail.display_type,
+                ail.is_rounding_line, COALESCE(ai.move_id, am.id), ail.id, COALESCE(ai.date, ai.date_invoice),
+                ail.create_uid, ail.create_date, ail.write_uid, ail.write_date, am.state, am.name,
+                0.0, 0.0, 0.0
+                FROM account_invoice_line ail
+                    JOIN account_invoice ai ON ail.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
+                    LEFT JOIN res_company rc ON ail.company_id = rc.id
+                JOIN account_move am ON am.old_invoice_id = ai.id
+                JOIN account_account aa ON ai.account_id = aa.id
+                WHERE aa.internal_type in ('receivable', 'payable')""",
+            )
     openupgrade.merge_models(env.cr, 'account.invoice.line', 'account.move.line', 'old_invoice_line_id')
+
     # Not Draft or Cancel Invoice Taxes
     openupgrade.logged_query(
         env.cr, """
@@ -366,23 +649,45 @@ def migration_invoice_moves(env):
             OR ait.account_analytic_id = aml.analytic_account_id)""",
     )
     # Draft or Cancel Invoice Taxes
-    openupgrade.logged_query(
-        env.cr, """
-        INSERT INTO account_move_line (company_id, journal_id, account_id,
-        sequence, name, price_unit, currency_id, tax_base_amount,
-        tax_line_id, analytic_account_id, move_id, old_invoice_tax_id,
-        exclude_from_invoice_tab, parent_state, quantity, partner_id, date,
-        create_uid, create_date, write_uid, write_date, move_name, credit, debit, balance)
-        SELECT ait.company_id, am.journal_id, ait.account_id, ait.sequence, ait.name,
-        ait.amount, ait.currency_id, ait.base, ait.tax_id,
-        ait.account_analytic_id, COALESCE(ai.move_id, am.id),
-        ait.id, TRUE, COALESCE(am.state, ai.state), 1.0, ai.commercial_partner_id, COALESCE(ai.date, ai.date_invoice),
-        ait.create_uid, ait.create_date, ait.write_uid, ait.write_date, am.name, 0.0, 0.0, 0.0
-        FROM account_invoice_tax ait
-        JOIN account_invoice ai ON ait.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
-        LEFT JOIN account_move am ON am.old_invoice_id = ai.id
-        WHERE COALESCE(ai.move_id, am.id) IS NOT NULL""",
-    )
+    if openupgrade.column_exists(env.cr, "account_move_line", "mig18_currency_id"):
+        openupgrade.logged_query(
+            env.cr, """
+            INSERT INTO account_move_line (company_id, journal_id, account_id,
+                sequence, name, price_unit, currency_id, mig18_currency_id, tax_base_amount,
+                tax_line_id, analytic_account_id, move_id, old_invoice_tax_id,
+                exclude_from_invoice_tab, parent_state, quantity, partner_id, date,
+                create_uid, create_date, write_uid, write_date, move_name, credit, debit, balance,
+                mig18_display_type
+            )
+            SELECT ait.company_id, am.journal_id, ait.account_id, ait.sequence, ait.name,
+                ait.amount, ait.currency_id, ait.currency_id, ait.base, ait.tax_id,
+                ait.account_analytic_id, COALESCE(ai.move_id, am.id),
+                ait.id, TRUE, COALESCE(am.state, ai.state), 1.0, ai.commercial_partner_id, COALESCE(ai.date, ai.date_invoice),
+                ait.create_uid, ait.create_date, ait.write_uid, ait.write_date, am.name, 0.0, 0.0, 0.0,
+                'tax'
+            FROM account_invoice_tax ait
+            JOIN account_invoice ai ON ait.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
+            LEFT JOIN account_move am ON am.old_invoice_id = ai.id
+            WHERE COALESCE(ai.move_id, am.id) IS NOT NULL""",
+        )
+    else:
+        openupgrade.logged_query(
+            env.cr, """
+            INSERT INTO account_move_line (company_id, journal_id, account_id,
+            sequence, name, price_unit, currency_id, tax_base_amount,
+            tax_line_id, analytic_account_id, move_id, old_invoice_tax_id,
+            exclude_from_invoice_tab, parent_state, quantity, partner_id, date,
+            create_uid, create_date, write_uid, write_date, move_name, credit, debit, balance)
+            SELECT ait.company_id, am.journal_id, ait.account_id, ait.sequence, ait.name,
+            ait.amount, ait.currency_id, ait.base, ait.tax_id,
+            ait.account_analytic_id, COALESCE(ai.move_id, am.id),
+            ait.id, TRUE, COALESCE(am.state, ai.state), 1.0, ai.commercial_partner_id, COALESCE(ai.date, ai.date_invoice),
+            ait.create_uid, ait.create_date, ait.write_uid, ait.write_date, am.name, 0.0, 0.0, 0.0
+            FROM account_invoice_tax ait
+            JOIN account_invoice ai ON ait.invoice_id = ai.id AND ai.state IN ('draft', 'cancel')
+            LEFT JOIN account_move am ON am.old_invoice_id = ai.id
+            WHERE COALESCE(ai.move_id, am.id) IS NOT NULL""",
+        )
     openupgrade.merge_models(env.cr, 'account.invoice.tax', 'account.move.line', 'old_invoice_tax_id')
     openupgrade.logged_query(
         env.cr, """
@@ -540,23 +845,42 @@ def migration_voucher_moves(env):
                 AND aml.old_voucher_line_id IS NULL""",
         )
     # Draft, cancel & proforma voucher lines
-    openupgrade.logged_query(
-        env.cr, """
-        INSERT INTO account_move_line (company_id, journal_id, account_id,
-        exclude_from_invoice_tab, sequence, name, quantity, price_unit, price_subtotal,
-        product_id, analytic_account_id, move_id, old_voucher_line_id,
-        date, create_uid, create_date, write_uid, write_date, parent_state, move_name,
-        credit, debit, balance)
-        SELECT avl.company_id, am.journal_id, avl.account_id, FALSE, avl.sequence, avl.name,
-        avl.quantity, avl.price_unit, avl.price_subtotal, avl.product_id,
-        avl.account_analytic_id, COALESCE(av.move_id, am.id), avl.id, COALESCE(am.date, avl.create_date),
-        avl.create_uid, avl.create_date, avl.write_uid, avl.write_date, am.state, am.name,
-        0.0, 0.0, 0.0
-        FROM account_voucher_line avl
-        JOIN account_voucher av ON avl.voucher_id = av.id AND av.state in ('draft', 'cancel', 'proforma')
-        LEFT JOIN account_move am ON am.old_voucher_id = av.id
-        WHERE COALESCE(av.move_id, am.id) IS NOT NULL""",
-    )
+    if openupgrade.column_exists(env.cr, "account_move_line", "mig18_currency_id"):
+        openupgrade.logged_query(
+            env.cr, """
+            INSERT INTO account_move_line (company_id, journal_id, account_id,
+            exclude_from_invoice_tab, sequence, name, quantity, price_unit, price_subtotal,
+            product_id, analytic_account_id, move_id, old_voucher_line_id,
+            date, create_uid, create_date, write_uid, write_date, parent_state, move_name,
+            credit, debit, balance, mig18_currency_id)
+            SELECT avl.company_id, am.journal_id, avl.account_id, FALSE, avl.sequence, avl.name,
+            avl.quantity, avl.price_unit, avl.price_subtotal, avl.product_id,
+            avl.account_analytic_id, COALESCE(av.move_id, am.id), avl.id, COALESCE(am.date, avl.create_date),
+            avl.create_uid, avl.create_date, avl.write_uid, avl.write_date, am.state, am.name,
+            0.0, 0.0, 0.0,av.currency_id
+            FROM account_voucher_line avl
+            JOIN account_voucher av ON avl.voucher_id = av.id AND av.state in ('draft', 'cancel', 'proforma')
+            LEFT JOIN account_move am ON am.old_voucher_id = av.id
+            WHERE COALESCE(av.move_id, am.id) IS NOT NULL""",
+        )
+    else:
+        openupgrade.logged_query(
+            env.cr, """
+            INSERT INTO account_move_line (company_id, journal_id, account_id,
+            exclude_from_invoice_tab, sequence, name, quantity, price_unit, price_subtotal,
+            product_id, analytic_account_id, move_id, old_voucher_line_id,
+            date, create_uid, create_date, write_uid, write_date, parent_state, move_name,
+            credit, debit, balance)
+            SELECT avl.company_id, am.journal_id, avl.account_id, FALSE, avl.sequence, avl.name,
+            avl.quantity, avl.price_unit, avl.price_subtotal, avl.product_id,
+            avl.account_analytic_id, COALESCE(av.move_id, am.id), avl.id, COALESCE(am.date, avl.create_date),
+            avl.create_uid, avl.create_date, avl.write_uid, avl.write_date, am.state, am.name,
+            0.0, 0.0, 0.0
+            FROM account_voucher_line avl
+            JOIN account_voucher av ON avl.voucher_id = av.id AND av.state in ('draft', 'cancel', 'proforma')
+            LEFT JOIN account_move am ON am.old_voucher_id = av.id
+            WHERE COALESCE(av.move_id, am.id) IS NOT NULL""",
+        )
     openupgrade.merge_models(env.cr, 'account.voucher.line', 'account.move.line', 'old_voucher_line_id')
     openupgrade.logged_query(
         env.cr, """
@@ -610,15 +934,15 @@ def fill_account_move_type(env):
         WHERE type IS NULL
         """,
     )
-    openupgrade.logged_query(
-        env.cr, """
-        UPDATE account_move_line aml
-        SET account_internal_type = aat.type
-        FROM account_account aa
-        JOIN account_account_type aat ON aa.user_type_id = aat.id
-        WHERE aml.account_id = aa.id AND aml.account_internal_type IS NULL
-        """,
-    )
+    # openupgrade.logged_query(
+    #     env.cr, """
+    #     UPDATE account_move_line aml
+    #     SET account_internal_type = aat.type
+    #     FROM account_account aa
+    #     JOIN account_account_type aat ON aa.user_type_id = aat.id
+    #     WHERE aml.account_id = aa.id AND aml.account_internal_type IS NULL
+    #     """,
+    # )
 
 
 def fill_res_partner_ranks(env):
@@ -1019,12 +1343,25 @@ def _recompute_move_entries_totals(env):
 
 
 def fill_account_move_line_missing_fields(env):
-    openupgrade.logged_query(env.cr, """
-        UPDATE account_move_line aml
-        SET account_root_id = aa.root_id
-        FROM account_account aa
-        WHERE aa.id = aml.account_id
-    """)
+    """
+    Changes:
+    1) account_root_id: No update as it was removed from 18.0.
+    2) tax_group_id: No update as it was computed by module
+      foodcoop_mig18_precompute_fields (12.0). Its value is stored by
+      mig18_tax_group_id.
+      So, here, skip if at least 1 record was set tax_group_id.
+    """
+
+    # openupgrade.logged_query(env.cr, """
+    #     UPDATE account_move_line aml
+    #     SET account_root_id = aa.root_id
+    #     FROM account_account aa
+    #     WHERE aa.id = aml.account_id
+    # """)
+    if env['account.move.line'].search([('tax_group_id', '!=', False)], limit=1):
+        # If at least one tax_group_id is set, we consider that the field was 
+        # already filled by module foodcoop_mig18_precompute_fields in 12.0.
+        return
     openupgrade.logged_query(env.cr, """
         UPDATE account_move_line aml
         SET tax_group_id = at.tax_group_id
