@@ -343,7 +343,8 @@ def post_statements(env):
     # instead, call it one by one.
     stmts = env["account.bank.statement"].browse(stmt_ids)
     for stmt in stmts:
-        stmt.button_post()
+        # trobz migrate: skip_check_constrains_account_id_journal_id
+        stmt.with_context(skip_check_constrains_account_id_journal_id=True).button_post()
 
 
 def pass_bank_statement_line_note_to_journal_entry_narration(env):
@@ -581,6 +582,17 @@ def map_account_payment_transfer(env):
 
 
 def fill_account_payment_reconciliation(env):
+    env.cr.execute(
+        """
+        SELECT 1
+        FROM account_payment
+        WHERE is_matched IS NOT NULL OR is_reconciled IS NOT NULL
+        LIMIT 1
+        """
+    )
+    has_prefilled_reconciliation = bool(env.cr.fetchone())
+    if has_prefilled_reconciliation:
+        return
     openupgrade.logged_query(
         env.cr,
         """
@@ -710,7 +722,8 @@ def fill_account_payment_with_no_move(env):
         )
         deprecated_accounts.deprecated = False
         try:
-            payment._synchronize_to_moves(
+            # trobz migrate: add context skip_check_constrains_account_id_journal_id to skip constraint
+            payment.with_context(skip_check_constrains_account_id_journal_id=True)._synchronize_to_moves(
                 [
                     "date",
                     "amount",
@@ -745,6 +758,36 @@ def try_delete_noupdate_records(env):
 
 
 def fill_account_move_line_amounts(env):
+    legacy_amount_currency = openupgrade.get_legacy_name("amount_currency")
+    if openupgrade.column_exists(env.cr, "account_move_line", "mig18_amount_currency"):
+        if openupgrade.column_exists(env.cr, "account_move_line", "amount_currency") and not openupgrade.column_exists(
+            env.cr, "account_move_line", legacy_amount_currency
+        ):
+            openupgrade.logged_query(
+                env.cr,
+                """
+                ALTER TABLE account_move_line
+                RENAME COLUMN amount_currency TO {}
+                """.format(legacy_amount_currency),
+            )
+        if openupgrade.column_exists(env.cr, "account_move_line", "mig18_amount_currency") and not openupgrade.column_exists(
+            env.cr, "account_move_line", "amount_currency"
+        ):
+            openupgrade.logged_query(
+                env.cr,
+                """
+                ALTER TABLE account_move_line
+                RENAME COLUMN mig18_amount_currency TO amount_currency
+                """,
+            )
+            openupgrade.logged_query(
+                env.cr,
+                """
+                UPDATE account_move_line aml
+                SET amount_currency = aml.debit-aml.credit
+                WHERE aml.amount_currency IS NULL""",
+            )
+        return
     openupgrade.logged_query(
         env.cr,
         """
@@ -930,12 +973,16 @@ def migrate(env, version):
     try_delete_noupdate_records(env)
     _create_hooks(env)
     fill_company_account_journal_suspense_account_id(env)
+
     fill_statement_lines_with_no_move(env)
+    
     fill_account_journal_payment_credit_debit_account_id(env)
     create_new_counterpart_account_payment_transfer(env)
     map_account_payment_transfer(env)
     fill_account_payment_reconciliation(env)
+
     fill_account_payment_with_no_move(env)
+    
     fill_account_bank_statement_line_reconciliation(env)
     post_statements(env)
     _delete_hooks(env)
